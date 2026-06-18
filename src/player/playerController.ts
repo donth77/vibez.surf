@@ -419,6 +419,21 @@ export class PlayerController {
    * runway extension for `seconds`. Callers await the returned promise
    * before popping the end-song panel so the track reads as extending
    * into the distance before the modal takes over.
+   *
+   * Handoff continuity:
+   *   - Origin is derived from the ship's CURRENT position with the lateral
+   *     offset backed out using the exact bitangent we'll reuse each frame.
+   *     Algebraically, `updatePostRoll` then re-adds `bitangent·inputScalar`
+   *     and recovers the ship's current position, regardless of what `t` we
+   *     sampled the bitangent at. (The earlier spline-sample approach
+   *     assumed normal update's bitangent matched the joinT bitangent, but
+   *     normal update samples at `tangentP=0.995` for stability, so the
+   *     two disagreed and the ship snapped sideways by up to the lateral
+   *     clamp × |Δbitangent|.)
+   *   - Tangent is still the spline tangent at joinT so the ship travels
+   *     along the post-roll runway geometry. `updatePostRoll` lerps
+   *     `_currentForward` toward this from the previous frame's forward
+   *     instead of hard-setting it, so there's no rotation snap.
    */
   startPostRoll(seconds: number, distance: number): Promise<void> {
     this.postRollResolve?.();
@@ -426,21 +441,15 @@ export class PlayerController {
     this.postRollElapsed = 0;
     this.postRollSeconds = seconds;
     this.postRollDistance = distance;
-    // Origin = the raw spline point at the join-T, NOT root.position.
-    // root.position already has `bitangent × inputScalar` baked in from
-    // normal update; if we captured that here and also re-applied it
-    // per frame in updatePostRoll, the ship would jump sideways by the
-    // lateral offset. Since normal update has position tracking to
-    // 1023/1024, the spline point at the join-T matches the ship's
-    // spline-centerline position at the instant audio ends → no snap.
     const joinT = 1023 / 1024;
-    this.trackData.spline.getPointAt(joinT, this._postRollOrigin);
     this.trackData.spline.getTangentAt(joinT, this._postRollTangent);
     if (this._postRollTangent.lengthSq() < 1e-8) this._postRollTangent.set(1, 0, 0);
     this._postRollTangent.normalize();
     this.trackData.spline.getBitangentPerpendicularToTangent(
       joinT, this._bitangentDesired, this._postRollBitangent,
     );
+    this._postRollOrigin.copy(this.root.position)
+      .addScaledVector(this._postRollBitangent, -this.inputScalar);
     this.mouseDeltaX = 0;
     this.frameSwipeDelta = 0;
     return new Promise<void>((resolve) => {
@@ -474,7 +483,15 @@ export class PlayerController {
       .addScaledVector(this._postRollTangent, forwardOffset)
       .addScaledVector(this._postRollBitangent, this.inputScalar);
 
-    this.applyForward(this._postRollTangent);
+    // Same smooth-rotation pattern as normal play so there's no orientation
+    // snap at the handoff — `_currentForward` still holds last frame's
+    // forward, and the target (the runway tangent at joinT) is constant for
+    // the whole post-roll, so the ship settles onto it over ~0.5s.
+    this._targetForward.copy(this._postRollTangent);
+    this._currentForward.lerp(this._targetForward, Math.min(1, this.rotationSmoothness * dt));
+    if (this._currentForward.lengthSq() < 1e-8) this._currentForward.set(1, 0, 0);
+    this._currentForward.normalize();
+    this.applyForward(this._currentForward);
     this.updateSpaceshipAnimation(dt);
 
     // Color / emissive / rocket fire from the song's last chunk (sampled
