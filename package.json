@@ -12,6 +12,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@vercel/analytics": "^2.0.1",
     "stats.js": "^0.17.0",
     "three": "^0.160.0"
   },

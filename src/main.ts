@@ -32,6 +32,11 @@ import { mountLoadingOverlay, type LoadingOverlay } from './ui/loadingOverlay';
 import { recordSong, computeRecentId, type SourceKind, type RecentSong } from './util/recentSongs';
 import { saveAudioBytes, loadAudioBytes } from './util/audioBytesStore';
 import { loadAudioFromArrayBuffer } from './audio/audioLoader';
+import { inject as injectAnalytics } from '@vercel/analytics';
+
+// Vercel Web Analytics. `mode: 'auto'` (the default) only sends events from the
+// production deployment; in dev it logs to the console instead of phoning home.
+injectAnalytics();
 
 const FFT_WINDOW_SIZE = 4096;
 const fftPool = new FftWorkerPool({ windowSize: FFT_WINDOW_SIZE });
