@@ -52,10 +52,19 @@ export function saveSunoModel(m: SunoModelId): void {
   localStorage.setItem(MODEL_KEY, m);
 }
 
-/** Abort primary request after this many ms — just past Vercel's 10s
- *  function-timeout so we notice the Vercel kill and fall back to the
- *  slower-but-unlimited secondary proxy. */
-const PRIMARY_TIMEOUT_MS = 12_000;
+/** Abort primary request after this many ms. Vercel free kills functions
+ *  at 10s but returns a 5xx rather than hanging, so this mostly catches
+ *  the cases where Vercel itself (not the function) is slow. 20s gives a
+ *  comfortable window without making users wait forever on a dead primary. */
+const PRIMARY_TIMEOUT_MS = 20_000;
+
+/** Fallback cold-start retry policy. Render free-tier proxies close the
+ *  first request with ERR_CONNECTION_CLOSED / 502 / 503 while the container
+ *  boots (~30–60s). We retry the last URL a few times with spacing so the
+ *  user rides through the cold start instead of seeing a hard failure. */
+const FALLBACK_MAX_ATTEMPTS = 4;
+const FALLBACK_RETRY_DELAY_MS = 10_000;
+const RETRYABLE_STATUSES = new Set([500, 502, 503, 504]);
 
 function getApiUrls(): string[] {
   const primary = (import.meta.env.VITE_SUNO_API_URL as string | undefined) || '';
@@ -182,10 +191,17 @@ function authHeaders(): Record<string, string> {
  * Primary gets a short timeout (PRIMARY_TIMEOUT_MS) because Vercel free
  * will kill the function at 10s anyway; we notice the abort and move on
  * rather than waiting around.
+ *
+ * The last URL (typically a Render free-tier fallback) gets
+ * FALLBACK_MAX_ATTEMPTS attempts spaced FALLBACK_RETRY_DELAY_MS apart so a
+ * cold-start `ERR_CONNECTION_CLOSED` / 502 / 503 doesn't fail the whole
+ * generation — one of the later attempts lands once the container is up.
+ * `onStatus` surfaces retry progress to the UI.
  */
 async function fetchWithFallback(
   buildUrl: (base: string) => string,
   init: RequestInit,
+  opts: { onStatus?: (msg: string) => void } = {},
 ): Promise<Response> {
   const urls = getApiUrls();
   if (urls.length === 0) throw new Error('Suno is not configured on this site.');
@@ -194,24 +210,68 @@ async function fetchWithFallback(
   for (let i = 0; i < urls.length; i++) {
     const base = urls[i]!;
     const isPrimary = i === 0 && urls.length > 1;
-    const controller = new AbortController();
-    const timer = isPrimary
-      ? setTimeout(() => controller.abort(), PRIMARY_TIMEOUT_MS)
-      : null;
-    try {
-      const res = await fetch(buildUrl(base), { ...init, signal: controller.signal });
-      if (timer) clearTimeout(timer);
-      // 5xx on primary → try fallback. 4xx → return as-is (user-fault).
-      if (!res.ok && res.status >= 500 && i < urls.length - 1) {
-        lastError = new Error(`HTTP ${res.status} from ${base}`);
-        continue;
+    const isLast = i === urls.length - 1;
+    const maxAttempts = isLast ? FALLBACK_MAX_ATTEMPTS : 1;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timer = isPrimary
+        ? setTimeout(() => controller.abort(), PRIMARY_TIMEOUT_MS)
+        : null;
+      const t0 = performance.now();
+      try {
+        const res = await fetch(buildUrl(base), { ...init, signal: controller.signal });
+        if (timer) clearTimeout(timer);
+        const elapsed = (performance.now() - t0).toFixed(0);
+        if (!res.ok && RETRYABLE_STATUSES.has(res.status)) {
+          // 5xx on a non-last URL → move to the next URL immediately.
+          if (!isLast) {
+            console.warn(
+              `[suno] primary HTTP ${res.status} from ${base} after ${elapsed}ms — falling back`,
+            );
+            lastError = new Error(`HTTP ${res.status} from ${base}`);
+            break;
+          }
+          // 5xx on the last URL → likely cold-start; back off and retry.
+          if (attempt < maxAttempts) {
+            console.warn(
+              `[suno] fallback HTTP ${res.status} from ${base} after ${elapsed}ms (attempt ${attempt}/${maxAttempts}) — retrying in ${FALLBACK_RETRY_DELAY_MS}ms`,
+            );
+            lastError = new Error(`HTTP ${res.status} from ${base}`);
+            opts.onStatus?.(
+              `Waking up generator (cold start, retry ${attempt + 1}/${maxAttempts})…`,
+            );
+            await sleep(FALLBACK_RETRY_DELAY_MS);
+            continue;
+          }
+        }
+        return res;
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        lastError = err;
+        const elapsed = (performance.now() - t0).toFixed(0);
+        const label = err instanceof DOMException && err.name === 'AbortError'
+          ? `aborted after ${elapsed}ms (timeout)`
+          : `fetch failed after ${elapsed}ms: ${err instanceof Error ? err.message : String(err)}`;
+        // Non-last URL → abandon this URL, try the next one.
+        if (!isLast) {
+          console.warn(`[suno] primary ${label} from ${base} — falling back`);
+          break;
+        }
+        // Last URL → retry if we have attempts left (cold-start case).
+        if (attempt < maxAttempts) {
+          console.warn(
+            `[suno] fallback ${label} from ${base} (attempt ${attempt}/${maxAttempts}) — retrying in ${FALLBACK_RETRY_DELAY_MS}ms`,
+          );
+          opts.onStatus?.(
+            `Waking up generator (cold start, retry ${attempt + 1}/${maxAttempts})…`,
+          );
+          await sleep(FALLBACK_RETRY_DELAY_MS);
+          continue;
+        }
+        console.warn(`[suno] fallback ${label} from ${base} — giving up after ${maxAttempts} attempts`);
+        throw err;
       }
-      return res;
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      lastError = err;
-      // Only iterate to the next URL if there IS one — otherwise rethrow.
-      if (i >= urls.length - 1) throw err;
     }
   }
   throw lastError ?? new Error('All Suno proxy URLs exhausted');
@@ -222,6 +282,7 @@ export async function generateFromPrompt(
   prompt: string,
   makeInstrumental: boolean = false,
   model: SunoModelId = loadSunoModel(),
+  opts: { onStatus?: (msg: string) => void } = {},
 ): Promise<SunoSongMeta[]> {
   const res = await fetchWithFallback(
     (base) => `${trimTrailingSlash(base)}/api/generate`,
@@ -238,6 +299,7 @@ export async function generateFromPrompt(
         wait_audio: false,
       }),
     },
+    opts,
   );
   if (!res.ok) await throwFriendlyError(res, 'generate');
   return normalizeSongList(await res.json());

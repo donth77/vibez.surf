@@ -661,7 +661,9 @@ fileBrowser = mountFileBrowser({
     // honestly show. Final 5% jumps when audio_url actually lands.
     const stopProgress = runSunoProgressTimer(() => loadingOverlay, 90);
     try {
-      const songs = await generateFromPrompt(prompt);
+      const songs = await generateFromPrompt(prompt, false, undefined, {
+        onStatus: (msg) => loadingOverlay?.setMessage(msg),
+      });
       if (songs.length === 0) throw new Error('Suno returned no songs.');
       const first = songs[0]!;
       const finished = await waitForSong(first.id, {
@@ -733,7 +735,9 @@ fileBrowser = mountFileBrowser({
       const stopProgress = runSunoProgressTimer(() => loadingOverlay, 90);
       let finished;
       try {
-        const songs = await generateFromPrompt(song.sourcePrompt);
+        const songs = await generateFromPrompt(song.sourcePrompt, false, undefined, {
+          onStatus: (msg) => loadingOverlay?.setMessage(msg),
+        });
         if (songs.length === 0) throw new Error('Suno returned no songs.');
         const first = songs[0]!;
         finished = await waitForSong(first.id, {
